@@ -1,7 +1,7 @@
 [project]
 name = "microsoft_sql_server_mcp"
-version = "0.1.0"
-description = "A Model Context Protocol (MCP) server that enables secure interaction with Microsoft SQL Server databases."
+version = "0.2.0"
+description = "A Model Context Protocol (MCP) server that enables secure interaction with Microsoft SQL Server databases. Fork of RichardHan/mssql_mcp_server with a pinned mcp SDK version, connection reuse, capped/escaped result output, a query timeout, and separate read/write tools."
 readme = "README.md"
 requires-python = ">=3.11"
 authors = [
@@ -18,8 +18,8 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
 ]
 dependencies = [
-    "mcp>=1.0.0",
-    "pymssql>=2.2.8",
+    "mcp>=1.0.0,<2.0.0",
+    "pymssql>=2.3.13",
 ]
 
 [tool.mcp]

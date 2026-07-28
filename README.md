@@ -3,6 +3,15 @@
 [![PyPI](https://img.shields.io/pypi/v/microsoft_sql_server_mcp)](https://pypi.org/project/microsoft_sql_server_mcp/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
+> This is a personal fork of [RichardHan/mssql_mcp_server](https://github.com/RichardHan/mssql_mcp_server) with the following changes:
+> - `mcp` pinned to `>=1.0.0,<2.0.0` (upstream was unpinned and would break on the next `mcp` 2.x release) and `pymssql` floor raised to `2.3.13` (older versions have no prebuilt wheel for recent Python/platform combos and fail building from source).
+> - The single `execute_sql` tool is split into **`execute_sql_read`** (read-only; runs in a transaction that is always rolled back, so even a write statement sent here has no persisted effect) and **`execute_sql_write`** (INSERT/UPDATE/DELETE/DDL, commits normally). Both carry MCP tool annotations (`readOnlyHint`/`destructiveHint`) so clients can distinguish them.
+> - Query result classification now uses `cursor.description` (the DB-API standard signal) instead of sniffing the first keyword of the query text, so CTEs (`WITH ... SELECT`) return their rows correctly instead of being misread as a write.
+> - Uncaught query errors now propagate as real MCP tool errors (`isError=True`) instead of being returned as normal-looking text.
+> - Results are capped at `MSSQL_MAX_ROWS` (default 1000) with a truncation note, and CSV output uses proper quoting/escaping (was a naive comma-join with no handling of embedded commas/NULL).
+> - Added `MSSQL_QUERY_TIMEOUT` (default 30s).
+> - The server reuses a single DB connection across calls instead of reconnecting on every request, reducing per-query latency.
+
 <a href="https://glama.ai/mcp/servers/29cpe19k30">
   <img width="380" height="200" src="https://glama.ai/mcp/servers/29cpe19k30/badge" alt="Microsoft SQL Server MCP server" />
 </a>
