@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 import gc
 import psutil
 import os
-from mssql_mcp_server.server import app
+from mssql_mcp_server.server import call_tool, list_resources
 
 
 class TestPerformance:
@@ -17,7 +17,7 @@ class TestPerformance:
     async def test_query_response_time(self):
         """Test that queries respond within acceptable time limits."""
         mock_conn = Mock()
-        mock_cursor = Mock()
+        mock_cursor = Mock(description=[("col",)])
         mock_conn.cursor.return_value = mock_cursor
         
         # Simulate reasonable query execution
@@ -31,7 +31,7 @@ class TestPerformance:
                 'MSSQL_DATABASE': 'testdb'
             }):
                 start_time = time.time()
-                result = await app.call_tool("execute_sql", {"query": "SELECT * FROM users"})
+                result = await call_tool("execute_sql_read", {"query": "SELECT * FROM users"})
                 end_time = time.time()
                 
                 # Query should complete in reasonable time (< 1 second for mock)
@@ -43,7 +43,7 @@ class TestPerformance:
     async def test_concurrent_query_performance(self):
         """Test performance under concurrent query load."""
         mock_conn = Mock()
-        mock_cursor = Mock()
+        mock_cursor = Mock(description=[("col",)])
         mock_conn.cursor.return_value = mock_cursor
         
         mock_cursor.description = [('count',)]
@@ -58,7 +58,7 @@ class TestPerformance:
                 # Run 50 concurrent queries
                 start_time = time.time()
                 tasks = [
-                    app.call_tool("execute_sql", {"query": f"SELECT COUNT(*) FROM table_{i}"})
+                    call_tool("execute_sql_read", {"query": f"SELECT COUNT(*) FROM table_{i}"})
                     for i in range(50)
                 ]
                 results = await asyncio.gather(*tasks)
@@ -75,7 +75,7 @@ class TestPerformance:
     async def test_large_result_set_performance(self):
         """Test performance with large result sets."""
         mock_conn = Mock()
-        mock_cursor = Mock()
+        mock_cursor = Mock(description=[("col",)])
         mock_conn.cursor.return_value = mock_cursor
         
         # Create large result set (10,000 rows)
@@ -90,13 +90,12 @@ class TestPerformance:
                 'MSSQL_DATABASE': 'testdb'
             }):
                 start_time = time.time()
-                result = await app.call_tool("execute_sql", {"query": "SELECT * FROM large_table"})
+                result = await call_tool("execute_sql_read", {"query": "SELECT * FROM large_table"})
                 end_time = time.time()
                 
                 # Should handle large results efficiently
                 assert len(result) == 1
-                lines = result[0].text.split('\n')
-                assert len(lines) == 10001  # Header + 10000 rows
+                assert "showing 1000 of 10000 rows" in result[0].text
                 
                 # Should complete in reasonable time (< 10 seconds)
                 assert end_time - start_time < 10.0
@@ -112,7 +111,7 @@ class TestMemoryUsage:
             pytest.skip("Memory monitoring not available")
         
         mock_conn = Mock()
-        mock_cursor = Mock()
+        mock_cursor = Mock(description=[("col",)])
         mock_conn.cursor.return_value = mock_cursor
         
         mock_cursor.fetchall.return_value = [('table1',), ('table2',)]
@@ -131,7 +130,7 @@ class TestMemoryUsage:
                 
                 # Run many operations
                 for _ in range(100):
-                    await app.list_resources()
+                    await list_resources()
                 
                 # Check memory after operations
                 gc.collect()
@@ -145,7 +144,7 @@ class TestMemoryUsage:
     async def test_large_data_memory_handling(self):
         """Test memory handling with large data sets."""
         mock_conn = Mock()
-        mock_cursor = Mock()
+        mock_cursor = Mock(description=[("col",)])
         mock_conn.cursor.return_value = mock_cursor
         
         # Create very large result
@@ -163,7 +162,7 @@ class TestMemoryUsage:
                 'MSSQL_DATABASE': 'testdb'
             }):
                 # Should handle large data without excessive memory use
-                result = await app.call_tool("execute_sql", {"query": "SELECT * FROM big_table"})
+                result = await call_tool("execute_sql_read", {"query": "SELECT * FROM big_table"})
                 
                 # Result should be created
                 assert len(result) == 1
@@ -180,7 +179,7 @@ class TestLoadHandling:
     async def test_burst_load_handling(self):
         """Test handling of sudden burst loads."""
         mock_conn = Mock()
-        mock_cursor = Mock()
+        mock_cursor = Mock(description=[("col",)])
         mock_conn.cursor.return_value = mock_cursor
         
         mock_cursor.fetchall.return_value = [('result',)]
@@ -196,7 +195,7 @@ class TestLoadHandling:
                 start_time = time.time()
                 tasks = []
                 for _ in range(100):
-                    tasks.append(app.call_tool("execute_sql", {"query": "SELECT 1"}))
+                    tasks.append(call_tool("execute_sql_read", {"query": "SELECT 1"}))
                 
                 results = await asyncio.gather(*tasks, return_exceptions=True)
                 end_time = time.time()
@@ -214,7 +213,7 @@ class TestLoadHandling:
     async def test_sustained_load_handling(self):
         """Test handling of sustained load over time."""
         mock_conn = Mock()
-        mock_cursor = Mock()
+        mock_cursor = Mock(description=[("col",)])
         mock_conn.cursor.return_value = mock_cursor
         
         mock_cursor.fetchall.return_value = [('ok',)]
@@ -233,7 +232,7 @@ class TestLoadHandling:
                 
                 while time.time() - start_time < 10:
                     try:
-                        result = await app.call_tool("execute_sql", {"query": "SELECT 'ok'"})
+                        result = await call_tool("execute_sql_read", {"query": "SELECT 'ok'"})
                         request_count += 1
                         assert "ok" in result[0].text
                     except Exception:
@@ -254,7 +253,7 @@ class TestScalability:
     async def test_resource_scaling(self):
         """Test handling of increasing number of resources."""
         mock_conn = Mock()
-        mock_cursor = Mock()
+        mock_cursor = Mock(description=[("col",)])
         mock_conn.cursor.return_value = mock_cursor
         
         # Test with different table counts
@@ -272,7 +271,7 @@ class TestScalability:
                     mock_cursor.fetchall.return_value = tables
                     
                     start_time = time.time()
-                    resources = await app.list_resources()
+                    resources = await list_resources()
                     end_time = time.time()
                     
                     assert len(resources) == count
@@ -285,7 +284,7 @@ class TestScalability:
     async def test_query_complexity_scaling(self):
         """Test performance with increasingly complex queries."""
         mock_conn = Mock()
-        mock_cursor = Mock()
+        mock_cursor = Mock(description=[("col",)])
         mock_conn.cursor.return_value = mock_cursor
         
         with patch('pymssql.connect', return_value=mock_conn):
@@ -312,7 +311,7 @@ class TestScalability:
                 
                 for query in queries:
                     start_time = time.time()
-                    result = await app.call_tool("execute_sql", {"query": query})
+                    result = await call_tool("execute_sql_read", {"query": query})
                     end_time = time.time()
                     
                     # All queries should complete successfully

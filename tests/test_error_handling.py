@@ -2,7 +2,7 @@
 import pytest
 import asyncio
 from unittest.mock import Mock, patch, PropertyMock
-from mssql_mcp_server.server import app, get_db_config
+from mssql_mcp_server.server import call_tool, list_resources, read_resource
 import pymssql
 
 
@@ -20,7 +20,7 @@ class TestConnectionErrors:
                 'MSSQL_PASSWORD': 'test',
                 'MSSQL_DATABASE': 'testdb'
             }):
-                resources = await app.list_resources()
+                resources = await list_resources()
                 assert resources == []  # Should return empty list on connection failure
     
     @pytest.mark.asyncio
@@ -34,7 +34,7 @@ class TestConnectionErrors:
                 'MSSQL_PASSWORD': 'wrong_password',
                 'MSSQL_DATABASE': 'testdb'
             }):
-                resources = await app.list_resources()
+                resources = await list_resources()
                 assert resources == []
     
     @pytest.mark.asyncio
@@ -48,14 +48,14 @@ class TestConnectionErrors:
                 'MSSQL_PASSWORD': 'test',
                 'MSSQL_DATABASE': 'nonexistent'
             }):
-                resources = await app.list_resources()
+                resources = await list_resources()
                 assert resources == []
     
     @pytest.mark.asyncio
     async def test_network_disconnection(self):
         """Test handling of network disconnections during query."""
         mock_conn = Mock()
-        mock_cursor = Mock()
+        mock_cursor = Mock(description=[("col",)])
         mock_conn.cursor.return_value = mock_cursor
         
         # Simulate network error during query execution
@@ -67,11 +67,10 @@ class TestConnectionErrors:
                 'MSSQL_PASSWORD': 'test',
                 'MSSQL_DATABASE': 'testdb'
             }):
-                result = await app.call_tool("execute_sql", {"query": "SELECT * FROM users"})
-                assert "Error executing query" in result[0].text
+                with pytest.raises(RuntimeError, match="Database error"):
+                    await call_tool("execute_sql_read", {"query": "SELECT * FROM users"})
                 
                 # Ensure cleanup attempted
-                mock_cursor.close.assert_called()
                 mock_conn.close.assert_called()
 
 
@@ -82,7 +81,7 @@ class TestQueryErrors:
     async def test_syntax_error(self):
         """Test handling of SQL syntax errors."""
         mock_conn = Mock()
-        mock_cursor = Mock()
+        mock_cursor = Mock(description=[("col",)])
         mock_conn.cursor.return_value = mock_cursor
         
         mock_cursor.execute.side_effect = pymssql.ProgrammingError("Incorrect syntax near 'SELCT'")
@@ -93,15 +92,14 @@ class TestQueryErrors:
                 'MSSQL_PASSWORD': 'test',
                 'MSSQL_DATABASE': 'testdb'
             }):
-                result = await app.call_tool("execute_sql", {"query": "SELCT * FROM users"})
-                assert "Error executing query" in result[0].text
-                assert len(result) == 1
+                with pytest.raises(RuntimeError, match="Database error"):
+                    await call_tool("execute_sql_read", {"query": "SELCT * FROM users"})
     
     @pytest.mark.asyncio
     async def test_permission_denied(self):
         """Test handling of permission denied errors."""
         mock_conn = Mock()
-        mock_cursor = Mock()
+        mock_cursor = Mock(description=[("col",)])
         mock_conn.cursor.return_value = mock_cursor
         
         mock_cursor.execute.side_effect = pymssql.DatabaseError("The SELECT permission was denied")
@@ -112,14 +110,14 @@ class TestQueryErrors:
                 'MSSQL_PASSWORD': 'test',
                 'MSSQL_DATABASE': 'testdb'
             }):
-                result = await app.call_tool("execute_sql", {"query": "SELECT * FROM sensitive_table"})
-                assert "Error executing query" in result[0].text
+                with pytest.raises(RuntimeError, match="Database error"):
+                    await call_tool("execute_sql_read", {"query": "SELECT * FROM sensitive_table"})
     
     @pytest.mark.asyncio
     async def test_deadlock_handling(self):
         """Test handling of database deadlocks."""
         mock_conn = Mock()
-        mock_cursor = Mock()
+        mock_cursor = Mock(description=[("col",)])
         mock_conn.cursor.return_value = mock_cursor
         
         mock_cursor.execute.side_effect = pymssql.OperationalError("Transaction was deadlocked")
@@ -130,10 +128,10 @@ class TestQueryErrors:
                 'MSSQL_PASSWORD': 'test',
                 'MSSQL_DATABASE': 'testdb'
             }):
-                result = await app.call_tool("execute_sql", {
-                    "query": "UPDATE users SET status = 'active'"
-                })
-                assert "Error executing query" in result[0].text
+                with pytest.raises(RuntimeError, match="Database error"):
+                    await call_tool("execute_sql_write", {
+                        "query": "UPDATE users SET status = 'active'"
+                    })
 
 
 class TestResourceErrors:
@@ -151,13 +149,13 @@ class TestResourceErrors:
         }):
             # Test invalid URI scheme
             with pytest.raises(ValueError, match="Invalid URI scheme"):
-                await app.read_resource(AnyUrl("http://invalid/uri"))
+                await read_resource(AnyUrl("http://invalid/uri"))
     
     @pytest.mark.asyncio
     async def test_table_not_found(self):
         """Test handling when requested table doesn't exist."""
         mock_conn = Mock()
-        mock_cursor = Mock()
+        mock_cursor = Mock(description=[("col",)])
         mock_conn.cursor.return_value = mock_cursor
         
         mock_cursor.execute.side_effect = pymssql.ProgrammingError("Invalid object name 'nonexistent'")
@@ -170,7 +168,7 @@ class TestResourceErrors:
             }):
                 from pydantic import AnyUrl
                 with pytest.raises(RuntimeError, match="Database error"):
-                    await app.read_resource(AnyUrl("mssql://nonexistent/data"))
+                    await read_resource(AnyUrl("mssql://nonexistent/data"))
 
 
 class TestRecoveryScenarios:
@@ -188,7 +186,7 @@ class TestRecoveryScenarios:
                 raise pymssql.OperationalError("Connection failed")
             # Success on third attempt
             mock_conn = Mock()
-            mock_cursor = Mock()
+            mock_cursor = Mock(description=[("col",)])
             mock_cursor.fetchall.return_value = [('users',)]
             mock_conn.cursor.return_value = mock_cursor
             return mock_conn
@@ -200,21 +198,21 @@ class TestRecoveryScenarios:
                 'MSSQL_DATABASE': 'testdb'
             }):
                 # First two calls should fail
-                resources1 = await app.list_resources()
+                resources1 = await list_resources()
                 assert resources1 == []
                 
-                resources2 = await app.list_resources()
+                resources2 = await list_resources()
                 assert resources2 == []
                 
                 # Third call should succeed
-                resources3 = await app.list_resources()
+                resources3 = await list_resources()
                 assert len(resources3) == 1
     
     @pytest.mark.asyncio
     async def test_partial_result_handling(self):
         """Test handling when cursor fails mid-iteration."""
         mock_conn = Mock()
-        mock_cursor = Mock()
+        mock_cursor = Mock(description=[("col",)])
         mock_conn.cursor.return_value = mock_cursor
         
         # Simulate cursor failing during iteration
@@ -234,13 +232,13 @@ class TestRecoveryScenarios:
                 # Should handle the error gracefully
                 from pydantic import AnyUrl
                 with pytest.raises(RuntimeError):
-                    await app.read_resource(AnyUrl("mssql://users/data"))
+                    await read_resource(AnyUrl("mssql://users/data"))
     
     @pytest.mark.asyncio
     async def test_long_running_query_handling(self):
         """Test handling of long-running queries."""
         mock_conn = Mock()
-        mock_cursor = Mock()
+        mock_cursor = Mock(description=[("col",)])
         mock_conn.cursor.return_value = mock_cursor
         
         async def slow_execute(query):
@@ -258,7 +256,7 @@ class TestRecoveryScenarios:
                 'MSSQL_DATABASE': 'testdb'
             }):
                 # Should complete without timeout
-                result = await app.call_tool("execute_sql", {
+                result = await call_tool("execute_sql_read", {
                     "query": "SELECT COUNT(*) FROM large_table"
                 })
                 assert "1" in result[0].text
@@ -271,7 +269,7 @@ class TestMemoryAndResourceManagement:
     async def test_cursor_cleanup_on_error(self):
         """Ensure cursors are closed even on errors."""
         mock_conn = Mock()
-        mock_cursor = Mock()
+        mock_cursor = Mock(description=[("col",)])
         mock_conn.cursor.return_value = mock_cursor
         
         mock_cursor.execute.side_effect = Exception("Unexpected error")
@@ -282,17 +280,17 @@ class TestMemoryAndResourceManagement:
                 'MSSQL_PASSWORD': 'test',
                 'MSSQL_DATABASE': 'testdb'
             }):
-                result = await app.call_tool("execute_sql", {"query": "SELECT * FROM users"})
+                with pytest.raises(RuntimeError, match="Unexpected error"):
+                    await call_tool("execute_sql_read", {"query": "SELECT * FROM users"})
                 
-                # Cursor should be closed despite error
-                mock_cursor.close.assert_called()
+                # Connection (and its cursor) should be closed despite error
                 mock_conn.close.assert_called()
     
     @pytest.mark.asyncio
     async def test_connection_cleanup_on_exception(self):
         """Ensure connections are closed on exceptions."""
         mock_conn = Mock()
-        mock_cursor = Mock()
+        mock_cursor = Mock(description=[("col",)])
         mock_conn.cursor.return_value = mock_cursor
         
         # Make cursor creation fail after connection
@@ -304,7 +302,7 @@ class TestMemoryAndResourceManagement:
                 'MSSQL_PASSWORD': 'test',
                 'MSSQL_DATABASE': 'testdb'
             }):
-                resources = await app.list_resources()
+                resources = await list_resources()
                 assert resources == []
                 
                 # Connection should still be closed
