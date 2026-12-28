@@ -10,7 +10,7 @@ from mcp.shared.exceptions import MCPError
 from mssql_mcp_server import server
 from mssql_mcp_server.server import _blocking_read, _blocking_write, rows_to_csv
 
-CFG = {"server": "x", "user": "u", "password": "p", "database": "d", "port": 1433}
+CFG = {"server": "x", "user": "u", "password": "p", "database": "d", "timeout": 30}
 
 
 # --------------------------------------------------------------------------- #
@@ -41,7 +41,6 @@ class FakeConn:
     def __init__(self, cursor):
         self._cursor = cursor
         self.committed = False
-        self.rolled_back = 0
         self.closed = False
 
     def cursor(self):
@@ -49,9 +48,6 @@ class FakeConn:
 
     def commit(self):
         self.committed = True
-
-    def rollback(self):
-        self.rolled_back += 1
 
     def close(self):
         self.closed = True
@@ -76,13 +72,12 @@ def test_rows_to_csv_quotes_and_nulls():
 # --------------------------------------------------------------------------- #
 # _blocking_read
 # --------------------------------------------------------------------------- #
-def test_blocking_read_rolls_back_and_closes_never_commits():
+def test_blocking_read_closes_and_never_commits():
     conn = FakeConn(FakeCursor(description=[("id",), ("name",)], rows=[(1, "a"), (2, "b")]))
     with _patch_connect(conn):
         text = _blocking_read(CFG, "SELECT * FROM t", max_rows=1000)
     assert "id,name" in text and "1,a" in text and "2,b" in text
-    assert conn.rolled_back == 1
-    assert conn.closed is True
+    assert conn.closed is True  # closing discards the transaction
     assert conn.committed is False
 
 
@@ -100,13 +95,13 @@ def test_blocking_read_rejects_statement_with_no_result_set():
     conn = FakeConn(FakeCursor(description=None))
     with _patch_connect(conn), pytest.raises(RuntimeError, match="execute_sql_write"):
         _blocking_read(CFG, "UPDATE t SET x=1", max_rows=10)
-    assert conn.rolled_back == 1  # still discarded
+    assert conn.committed is False
     assert conn.closed is True
 
 
 def test_blocking_read_closes_on_execute_error():
     conn = FakeConn(FakeCursor(execute_error=pymssql.OperationalError("boom")))
-    with _patch_connect(conn), pytest.raises(pymssql.Error):
+    with _patch_connect(conn), pytest.raises(RuntimeError, match="Database error"):
         _blocking_read(CFG, "SELECT bad", max_rows=10)
     assert conn.closed is True
 
@@ -123,12 +118,11 @@ def test_blocking_write_commits_and_closes():
     assert conn.closed is True
 
 
-def test_blocking_write_rolls_back_and_reraises_on_error():
+def test_blocking_write_does_not_commit_on_error():
     conn = FakeConn(FakeCursor(execute_error=pymssql.OperationalError("deadlock")))
-    with _patch_connect(conn), pytest.raises(pymssql.Error):
+    with _patch_connect(conn), pytest.raises(RuntimeError, match="Database error"):
         _blocking_write(CFG, "UPDATE t SET x=1")
     assert conn.committed is False
-    assert conn.rolled_back == 1
     assert conn.closed is True
 
 

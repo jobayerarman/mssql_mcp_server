@@ -26,10 +26,10 @@ class TestGetDbConfig:
         assert cfg["user"] == "testuser"
         assert cfg["password"] == "testpass"
         assert cfg["database"] == "testdb"
-        assert cfg["port"] == 1433
+        assert "port" not in cfg  # pymssql applies its own default
         assert cfg["timeout"] == 30
         assert cfg["login_timeout"] == 15
-        assert "encrypt" not in cfg  # never a bare kwarg; expressed via server string only
+        assert "encryption" not in cfg
 
     def test_custom_server_and_port(self):
         with patch.dict(os.environ, _env(MSSQL_SERVER="db.example.com", MSSQL_PORT="14330"), clear=True):
@@ -40,7 +40,7 @@ class TestGetDbConfig:
     def test_invalid_port_falls_back_to_default(self):
         with patch.dict(os.environ, _env(MSSQL_PORT="not-a-number"), clear=True):
             cfg = get_db_config()
-        assert cfg["port"] == 1433  # regression: old code left the bad string in place
+        assert "port" not in cfg  # regression: old code left the bad string in place
 
     def test_invalid_timeouts_fall_back(self):
         with patch.dict(
@@ -57,25 +57,26 @@ class TestGetDbConfig:
             cfg = get_db_config()
         assert cfg["login_timeout"] == 5
 
-    def test_azure_sql_sets_tds_and_encrypt_string(self):
+    def test_azure_sql_requires_encryption(self):
         with patch.dict(
             os.environ, _env(MSSQL_SERVER="myserver.database.windows.net"), clear=True
         ):
             cfg = get_db_config()
         assert cfg["tds_version"] == "7.4"
-        assert cfg["server"].endswith(";Encrypt=yes;TrustServerCertificate=no")
+        assert cfg["encryption"] == "require"
+        assert cfg["server"] == "myserver.database.windows.net"
 
     def test_non_azure_encrypt_opt_in(self):
         with patch.dict(os.environ, _env(MSSQL_ENCRYPT="true"), clear=True):
             cfg = get_db_config()
         assert cfg["tds_version"] == "7.4"
-        assert cfg["server"].endswith(";Encrypt=yes;TrustServerCertificate=yes")
+        assert cfg["encryption"] == "require"
 
     def test_non_azure_encrypt_default_off(self):
         with patch.dict(os.environ, _env(), clear=True):
             cfg = get_db_config()
         assert "tds_version" not in cfg
-        assert ";Encrypt=" not in cfg["server"]
+        assert "encryption" not in cfg
 
     def test_localdb_conversion(self):
         with patch.dict(

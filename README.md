@@ -4,14 +4,14 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 > This is a personal fork of [RichardHan/mssql_mcp_server](https://github.com/RichardHan/mssql_mcp_server) with the following changes:
-> - Built on the **`mcp` 2.x `MCPServer` API** (pinned `mcp>=2.1,<3`); `pymssql` floor `2.3.13` (older versions have no prebuilt wheel for recent Python/platform combos).
+> - Built on the **`mcp` 2.x `MCPServer` API** (pinned `mcp>=2.1,<3`); `pymssql` floor `2.5.0` (2.3.13 hangs when the connection drops during a query).
 > - **Dual transport:** the default `mssql_mcp_server` entry point speaks **stdio** (unchanged); a second entry point `mssql_mcp_server-http` (or `MSSQL_MCP_TRANSPORT=http`) serves the **stateless Streamable HTTP** transport. See [Transports](#transports).
-> - **Stateless by design:** every tool call opens and closes its own DB connection, so the process holds no cross-request state and any connection/process can restart with no recovery logic. Blocking `pymssql` calls run on a worker thread so concurrent HTTP requests proceed in parallel.
-> - The single `execute_sql` tool is split into **`execute_sql_read`** (read-only; runs in a transaction that is always rolled back, so even a write statement sent here has no persisted effect) and **`execute_sql_write`** (INSERT/UPDATE/DELETE/DDL, commits normally). Both carry MCP tool annotations (`read_only_hint`/`destructive_hint`).
+> - **Stateless by design:** every tool call opens and closes its own DB connection, so the process holds no cross-request state and any connection/process can restart with no recovery logic. Queries run on worker threads (up to 4 at once), so a slow query does not block the server.
+> - The single `execute_sql` tool is split into **`execute_sql_read`** (read-only; runs in a transaction that is rolled back afterwards; a batch containing its own `COMMIT` is **not** blocked, so pair it with a least-privilege login) and **`execute_sql_write`** (INSERT/UPDATE/DELETE/DDL, commits normally). Both carry MCP tool annotations (`read_only_hint`/`destructive_hint`).
 > - Result-vs-write classification uses `cursor.description` (the DB-API standard signal), so CTEs (`WITH ... SELECT`) return their rows correctly.
 > - DB errors are returned as MCP tool errors (`is_error=True`) carrying the real message, not normal-looking text.
 > - Results are capped at `MSSQL_MAX_ROWS` (default 1000) with a truncation note; CSV output uses proper quoting/escaping.
-> - Added `MSSQL_QUERY_TIMEOUT` (default 30s) and `MSSQL_LOGIN_TIMEOUT` (default 15s).
+> - Added `MSSQL_QUERY_TIMEOUT` (default 30s) and `MSSQL_LOGIN_TIMEOUT` (default 15s); a timed-out query is reported as a timeout.
 
 <a href="https://glama.ai/mcp/servers/29cpe19k30">
   <img width="380" height="200" src="https://glama.ai/mcp/servers/29cpe19k30/badge" alt="Microsoft SQL Server MCP server" />
@@ -79,7 +79,7 @@ MSSQL_PASSWORD=your_password
 ### Optional Settings
 ```bash
 MSSQL_PORT=1433                 # Custom port (default: 1433)
-MSSQL_ENCRYPT=true              # Force encryption
+MSSQL_ENCRYPT=true              # Force encryption (pymssql `encryption=require`)
 MSSQL_QUERY_TIMEOUT=30          # Per-query timeout, seconds (0 = unlimited)
 MSSQL_LOGIN_TIMEOUT=15          # Connect/login timeout, seconds
 MSSQL_MAX_ROWS=1000             # Row cap for execute_sql_read results

@@ -3,24 +3,27 @@
 Rewritten on the `mcp` 2.x high-level ``MCPServer`` API with a **stateless** design:
 every tool call opens and closes its own ``pymssql`` connection, so the process holds
 no cross-request state and any connection/process can be restarted with no recovery
-logic. The blocking ``pymssql`` calls run on a worker thread so concurrent
-Streamable-HTTP requests proceed in parallel.
+logic. The blocking ``pymssql`` calls run on worker threads, a few at a time, so a
+slow query does not hold up other requests.
 
 Two entry points share this module (see ``__init__.py``):
   * ``mssql_mcp_server``        -- stdio transport (default; unchanged registration)
   * ``mssql_mcp_server-http``   -- stateless Streamable HTTP transport
 """
 
+import contextlib
 import csv
 import io
 import logging
 import os
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from typing import NamedTuple, TypeVar
 
 import anyio
+import anyio.to_thread
 import pymssql
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
@@ -34,6 +37,35 @@ logger = logging.getLogger("mssql_mcp_server")
 
 READ_TOOL = "execute_sql_read"
 WRITE_TOOL = "execute_sql_write"
+
+# Queries running at the same time; further calls wait for a free slot.
+MAX_CONCURRENT_QUERIES = 4
+
+T = TypeVar("T")
+
+
+def sanitize_error_message(message: str) -> str:
+    """Remove credentials from a database error before it is logged or returned."""
+    message = re.sub(
+        r"""(?i)(\b(?:password|pwd)\b\s*(?:=|:)?\s*)(?:'[^']*'|"[^"]*"|[^\s,;]+)""",
+        r"\1<redacted>",
+        message,
+    )
+    password = os.getenv("MSSQL_PASSWORD")
+    if password:
+        message = message.replace(password, "<redacted>")
+    return message
+
+
+def _seconds_from_env(name: str, default: int) -> int:
+    value = os.getenv(name)
+    if not value:
+        return default
+    try:
+        return int(value)
+    except ValueError:
+        logger.warning(f"Invalid {name} value: {value}. Using default ({default}s).")
+        return default
 
 
 def validate_table_name(table_name: str) -> str:
@@ -54,61 +86,41 @@ def get_db_config() -> dict:
     startup (in the lifespan) so a bad ``.env`` fails fast instead of on first query.
     """
     server = os.getenv("MSSQL_SERVER", "localhost")
-    logger.info(f"MSSQL_SERVER environment variable: {os.getenv('MSSQL_SERVER', 'NOT SET')}")
-    logger.info(f"Using server: {server}")
 
     # LocalDB: (localdb)\instance -> .\instance
     if server.startswith("(localdb)\\"):
         instance_name = server.replace("(localdb)\\", "")
         server = f".\\{instance_name}"
-        logger.info(f"Detected LocalDB connection, converted to: {server}")
+        logger.debug(f"Detected LocalDB connection, converted to: {server}")
 
     config: dict = {
         "server": server,
         "user": os.getenv("MSSQL_USER"),
         "password": os.getenv("MSSQL_PASSWORD"),
         "database": os.getenv("MSSQL_DATABASE"),
-        "port": 1433,
     }
 
-    # Port (Issue #8) -- reset to the default on an unparseable value (bug fix: the
-    # old code left the invalid string in place).
+    # Port support (Issue #8); left out unless set, so pymssql uses its own default
     port = os.getenv("MSSQL_PORT")
     if port:
         try:
             config["port"] = int(port)
         except ValueError:
-            logger.warning(f"Invalid MSSQL_PORT value: {port!r}. Using default port 1433.")
-            config["port"] = 1433
+            logger.warning(f"Invalid MSSQL_PORT value: {port}. Using default port.")
 
-    # Query timeout in seconds; 0 = unlimited (pymssql semantics).
-    timeout_str = os.getenv("MSSQL_QUERY_TIMEOUT", "30")
-    try:
-        config["timeout"] = int(timeout_str)
-    except ValueError:
-        logger.warning(f"Invalid MSSQL_QUERY_TIMEOUT value: {timeout_str!r}. Using default (30s).")
-        config["timeout"] = 30
+    # Query timeout in seconds; 0 = unlimited, matching pymssql's own default semantics
+    config["timeout"] = _seconds_from_env("MSSQL_QUERY_TIMEOUT", 30)
+    # Every call logs in, so an unreachable server must fail well before pymssql's 60s
+    config["login_timeout"] = _seconds_from_env("MSSQL_LOGIN_TIMEOUT", 15)
 
-    # Login timeout -- with per-request connects, an unreachable server would
-    # otherwise hang ~60s (pymssql default) on *every* call.
-    login_timeout_str = os.getenv("MSSQL_LOGIN_TIMEOUT", "15")
-    try:
-        config["login_timeout"] = int(login_timeout_str)
-    except ValueError:
-        logger.warning(
-            f"Invalid MSSQL_LOGIN_TIMEOUT value: {login_timeout_str!r}. Using default (15s)."
-        )
-        config["login_timeout"] = 15
-
-    # Encryption / Azure SQL (Issues #11, #28)
-    if config["server"] and ".database.windows.net" in config["server"]:
-        config["tds_version"] = "7.4"  # required for Azure SQL
-        if os.getenv("MSSQL_ENCRYPT", "true").lower() == "true":
-            config["server"] += ";Encrypt=yes;TrustServerCertificate=no"
-    else:
-        if os.getenv("MSSQL_ENCRYPT", "false").lower() == "true":
-            config["tds_version"] = "7.4"
-            config["server"] += ";Encrypt=yes;TrustServerCertificate=yes"
+    # Encryption: on by default for Azure SQL (Issue #11), opt-in elsewhere. When it is
+    # not requested the option is left out, so FreeTDS keeps its own default.
+    is_azure = ".database.windows.net" in server
+    if is_azure:
+        config["tds_version"] = "7.4"  # Required for Azure SQL
+    if os.getenv("MSSQL_ENCRYPT", "true" if is_azure else "false").lower() == "true":
+        config["tds_version"] = "7.4"
+        config["encryption"] = "require"
 
     # Windows Authentication (Issue #7)
     if os.getenv("MSSQL_WINDOWS_AUTH", "false").lower() == "true":
@@ -117,7 +129,7 @@ def get_db_config() -> dict:
             raise ValueError("Missing required database configuration")
         config.pop("user", None)
         config.pop("password", None)
-        logger.info("Using Windows Authentication")
+        logger.debug("Using Windows Authentication")
     else:
         if not all([config["user"], config["password"], config["database"]]):
             logger.error(
@@ -142,60 +154,93 @@ def rows_to_csv(columns: list[str], rows: list[tuple]) -> str:
 
 # --- Per-request DB access (stateless) ---------------------------------------
 #
-# Each call opens its own connection and closes it in `finally`. No module-level
-# connection, no pool, no lock, no stale-connection retry: a fresh connect every
-# time means there is nothing to go stale, and concurrent requests never share a
-# cursor. The connect cost (a TCP + login round trip per query) is the price of
-# holding zero cross-request state.
+# Each call opens its own connection and closes it in `finally`, so there is
+# nothing to go stale and concurrent requests never share a cursor. The connect
+# cost (a TCP + login round trip per query) is the price of holding zero
+# cross-request state.
+
+
+class QueryResult(NamedTuple):
+    columns: list[str] | None  # None when the statement returned no result set
+    rows: list[tuple]
+    affected_rows: int
+
+
+def _run_sql(cfg: dict, query: str, *, commit: bool) -> QueryResult:
+    """Run one query on its own connection. Blocks, so call it through _run_blocking().
+
+    Without commit, closing the connection rolls the transaction back. Nothing is
+    retried: a write whose connection dropped may already have reached the server.
+    """
+    try:
+        conn = pymssql.connect(**cfg)
+    except Exception as e:
+        raise RuntimeError(
+            f"Could not connect to SQL Server: {sanitize_error_message(str(e))}"
+        ) from e
+
+    # Exception, not pymssql.Error: on a dead connection pymssql raises
+    # _mssql.MSSQLDriverException, which is not a subclass of pymssql.Error.
+    try:
+        cursor = conn.cursor()
+        cursor.execute(query)
+        if commit:
+            conn.commit()
+            return QueryResult(None, [], cursor.rowcount)
+        if cursor.description is None:
+            return QueryResult(None, [], cursor.rowcount)
+        columns = [desc[0] for desc in cursor.description]
+        return QueryResult(columns, cursor.fetchall(), cursor.rowcount)
+    except Exception as e:
+        message = sanitize_error_message(str(e))
+        if "timed out" in message.lower():
+            advice = (
+                "Check whether the change was applied before running it again."
+                if commit
+                else "Narrow the query (date range, TOP) and try again."
+            )
+            raise RuntimeError(
+                f"Query timed out after {cfg['timeout']} seconds. {advice}"
+            ) from e
+        raise RuntimeError(f"Database error: {message}") from e
+    finally:
+        with contextlib.suppress(Exception):
+            conn.close()
 
 
 def _blocking_read(cfg: dict, query: str, max_rows: int) -> str:
-    """Run a read-only query. Always rolled back -- a write/DDL statement sent
-    here has no persisted effect."""
-    conn = pymssql.connect(**cfg)
-    try:
-        cursor = conn.cursor()
-        cursor.execute(query)
-        if cursor.description is None:
-            raise RuntimeError(
-                f"{READ_TOOL} is read-only and this statement returned no result set "
-                f"-- nothing was persisted. Use {WRITE_TOOL} for data changes."
-            )
-        columns = [desc[0] for desc in cursor.description]
-        rows = cursor.fetchall()
-        text = rows_to_csv(columns, rows[:max_rows])
-        if len(rows) > max_rows:
-            text += (
-                f"\n... [truncated: showing {max_rows} of {len(rows)} rows "
-                f"-- narrow your query with TOP/WHERE to see more]"
-            )
-        return text
-    finally:
-        try:
-            conn.rollback()
-        except pymssql.Error:
-            pass
-        conn.close()
+    """Run a query without committing and return its rows as CSV."""
+    result = _run_sql(cfg, query, commit=False)
+    if result.columns is None:
+        raise RuntimeError(
+            f"{READ_TOOL} is read-only and this statement returned no result set, "
+            f"so it was rolled back. Use {WRITE_TOOL} for data changes."
+        )
+    text = rows_to_csv(result.columns, result.rows[:max_rows])
+    if len(result.rows) > max_rows:
+        text += (
+            f"\n... [truncated: showing {max_rows} of {len(result.rows)} rows "
+            f"-- narrow your query with TOP/WHERE to see more]"
+        )
+    return text
 
 
 def _blocking_write(cfg: dict, query: str) -> str:
-    """Run an INSERT/UPDATE/DELETE/DDL statement and commit. Never auto-retried:
-    a network blip after the statement reached the server could otherwise cause a
-    double-execute."""
-    conn = pymssql.connect(**cfg)
-    try:
-        cursor = conn.cursor()
-        cursor.execute(query)
-        conn.commit()
-        return f"Query executed successfully. Rows affected: {cursor.rowcount}"
-    except pymssql.Error:
-        try:
-            conn.rollback()
-        except pymssql.Error:
-            pass
-        raise
-    finally:
-        conn.close()
+    """Run an INSERT/UPDATE/DELETE/DDL statement and commit it."""
+    result = _run_sql(cfg, query, commit=True)
+    return f"Query executed successfully. Rows affected: {result.affected_rows}"
+
+
+_query_slots = anyio.CapacityLimiter(MAX_CONCURRENT_QUERIES)
+
+
+async def _run_blocking(function: Callable[[], T]) -> T:
+    """Run blocking database work on a worker thread, so the server keeps answering.
+
+    A cancelled request keeps its slot until the thread finishes, because pymssql
+    cannot be interrupted.
+    """
+    return await anyio.to_thread.run_sync(function, limiter=_query_slots)
 
 
 # --- Server ----------------------------------------------------------------
@@ -210,9 +255,9 @@ class AppContext:
 async def app_lifespan(server: MCPServer) -> AsyncIterator[AppContext]:
     """Build and validate the DB config once at startup. No connection is held."""
     cfg = get_db_config()
-    safe = cfg["server"].split(";", 1)[0]
+    safe = cfg["server"] + (f":{cfg['port']}" if "port" in cfg else "")
     logger.info(
-        f"Database config: {safe}:{cfg['port']}/{cfg['database']} "
+        f"Database config: {safe}/{cfg['database']} "
         f"as {cfg.get('user', 'Windows Auth')}"
     )
     yield AppContext(cfg=cfg)
@@ -233,8 +278,8 @@ _WRITE_ANNOTATIONS = ToolAnnotations(
     annotations=_READ_ANNOTATIONS,
     description=(
         "Execute a read-only SQL query (SELECT, CTEs, etc.) on the SQL Server. "
-        "Runs inside a transaction that is always rolled back, so a write statement "
-        f"sent here has no persisted effect -- use {WRITE_TOOL} for data changes."
+        "Runs inside a transaction that is rolled back afterwards. Never send a write "
+        f"or a COMMIT here -- use {WRITE_TOOL} for data changes."
     ),
 )
 async def execute_sql_read(query: str, ctx: Context[AppContext, None]) -> CallToolResult:
@@ -245,9 +290,9 @@ async def execute_sql_read(query: str, ctx: Context[AppContext, None]) -> CallTo
     cfg = ctx.request_context.lifespan_context.cfg
     max_rows = int(os.getenv("MSSQL_MAX_ROWS", "1000"))
     try:
-        text = await anyio.to_thread.run_sync(_blocking_read, cfg, query, max_rows)
+        text = await _run_blocking(lambda: _blocking_read(cfg, query, max_rows))
         return CallToolResult(content=[TextContent(type="text", text=text)])
-    except (pymssql.Error, RuntimeError, ValueError) as exc:
+    except (RuntimeError, ValueError) as exc:
         logger.info(f"{READ_TOOL} failed: {exc}")
         return CallToolResult(content=[TextContent(type="text", text=str(exc))], is_error=True)
 
@@ -267,9 +312,9 @@ async def execute_sql_write(query: str, ctx: Context[AppContext, None]) -> CallT
         )
     cfg = ctx.request_context.lifespan_context.cfg
     try:
-        text = await anyio.to_thread.run_sync(_blocking_write, cfg, query)
+        text = await _run_blocking(lambda: _blocking_write(cfg, query))
         return CallToolResult(content=[TextContent(type="text", text=text)])
-    except (pymssql.Error, ValueError) as exc:
+    except (RuntimeError, ValueError) as exc:
         logger.info(f"{WRITE_TOOL} failed: {exc}")
         return CallToolResult(content=[TextContent(type="text", text=str(exc))], is_error=True)
 
@@ -292,8 +337,8 @@ async def table_data(table: str) -> str:
     """
     safe_table = validate_table_name(table)
     cfg = get_db_config()
-    return await anyio.to_thread.run_sync(
-        _blocking_read, cfg, f"SELECT TOP 100 * FROM {safe_table}", 100
+    return await _run_blocking(
+        lambda: _blocking_read(cfg, f"SELECT TOP 100 * FROM {safe_table}", 100)
     )
 
 

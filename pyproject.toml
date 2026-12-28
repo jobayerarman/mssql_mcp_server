@@ -21,7 +21,9 @@ classifiers = [
 ]
 dependencies = [
     "mcp>=2.1,<3",
-    "pymssql>=2.3.13",
+    "anyio>=4.5",
+    # 2.3.13 hangs when the connection drops during a query, ignoring its timeout
+    "pymssql>=2.5.0",
 ]
 
 [tool.mcp]
