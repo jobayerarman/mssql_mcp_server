@@ -1,168 +1,145 @@
-"""Test database configuration and environment variable handling."""
-import pytest
+"""``get_db_config`` and ``validate_table_name``."""
+
 import os
 from unittest.mock import patch
+
+import pytest
+
 from mssql_mcp_server.server import get_db_config, validate_table_name
 
 
-class TestDatabaseConfiguration:
-    """Test database configuration from environment variables."""
-    
-    def test_default_configuration(self):
-        """Test default configuration values."""
-        with patch.dict(os.environ, {
-            'MSSQL_USER': 'testuser',
-            'MSSQL_PASSWORD': 'testpass',
-            'MSSQL_DATABASE': 'testdb'
-        }, clear=True):
-            config = get_db_config()
-            assert config['server'] == 'localhost'
-            assert config['user'] == 'testuser'
-            assert config['password'] == 'testpass'
-            assert config['database'] == 'testdb'
-            assert 'port' not in config
-    
+def _env(**overrides):
+    base = {
+        "MSSQL_USER": "testuser",
+        "MSSQL_PASSWORD": "testpass",
+        "MSSQL_DATABASE": "testdb",
+    }
+    base.update(overrides)
+    return base
+
+
+class TestGetDbConfig:
+    def test_defaults(self):
+        with patch.dict(os.environ, _env(), clear=True):
+            cfg = get_db_config()
+        assert cfg["server"] == "localhost"
+        assert cfg["user"] == "testuser"
+        assert cfg["password"] == "testpass"
+        assert cfg["database"] == "testdb"
+        assert cfg["port"] == 1433
+        assert cfg["timeout"] == 30
+        assert cfg["login_timeout"] == 15
+        assert "encrypt" not in cfg  # never a bare kwarg; expressed via server string only
+
     def test_custom_server_and_port(self):
-        """Test custom server and port configuration."""
-        with patch.dict(os.environ, {
-            'MSSQL_SERVER': 'custom-server.com',
-            'MSSQL_PORT': '1433',
-            'MSSQL_USER': 'testuser',
-            'MSSQL_PASSWORD': 'testpass',
-            'MSSQL_DATABASE': 'testdb'
-        }):
-            config = get_db_config()
-            assert config['server'] == 'custom-server.com'
-            assert config['port'] == 1433
-    
-    def test_invalid_port(self):
-        """Test invalid port handling."""
-        with patch.dict(os.environ, {
-            'MSSQL_PORT': 'invalid',
-            'MSSQL_USER': 'testuser',
-            'MSSQL_PASSWORD': 'testpass',
-            'MSSQL_DATABASE': 'testdb'
-        }):
-            config = get_db_config()
-            assert 'port' not in config  # Invalid port should be ignored
-    
-    def test_azure_sql_configuration(self):
-        """Test Azure SQL automatic encryption configuration."""
-        with patch.dict(os.environ, {
-            'MSSQL_SERVER': 'myserver.database.windows.net',
-            'MSSQL_USER': 'testuser',
-            'MSSQL_PASSWORD': 'testpass',
-            'MSSQL_DATABASE': 'testdb'
-        }):
-            config = get_db_config()
-            assert config['encrypt'] == True
-            assert config['tds_version'] == '7.4'
-    
-    def test_localdb_configuration(self):
-        """Test LocalDB connection string conversion."""
-        with patch.dict(os.environ, {
-            'MSSQL_SERVER': '(localdb)\\MSSQLLocalDB',
-            'MSSQL_DATABASE': 'testdb',
-            'MSSQL_WINDOWS_AUTH': 'true'
-        }):
-            config = get_db_config()
-            assert config['server'] == '.\\MSSQLLocalDB'
-            assert 'user' not in config
-            assert 'password' not in config
-    
-    def test_windows_authentication(self):
-        """Test Windows authentication configuration."""
-        with patch.dict(os.environ, {
-            'MSSQL_SERVER': 'localhost',
-            'MSSQL_DATABASE': 'testdb',
-            'MSSQL_WINDOWS_AUTH': 'true'
-        }):
-            config = get_db_config()
-            assert 'user' not in config
-            assert 'password' not in config
-    
-    def test_missing_required_config_sql_auth(self):
-        """Test missing required configuration for SQL authentication."""
-        with patch.dict(os.environ, {
-            'MSSQL_SERVER': 'localhost'
-        }, clear=True):
-            with pytest.raises(ValueError, match="Missing required database configuration"):
-                get_db_config()
-    
-    def test_missing_database_windows_auth(self):
-        """Test missing database for Windows authentication."""
-        with patch.dict(os.environ, {
-            'MSSQL_WINDOWS_AUTH': 'true'
-        }, clear=True):
-            with pytest.raises(ValueError, match="Missing required database configuration"):
-                get_db_config()
-    
-    def test_encryption_settings(self):
-        """Test various encryption settings."""
-        # Non-Azure with encryption
-        with patch.dict(os.environ, {
-            'MSSQL_SERVER': 'localhost',
-            'MSSQL_ENCRYPT': 'true',
-            'MSSQL_USER': 'testuser',
-            'MSSQL_PASSWORD': 'testpass',
-            'MSSQL_DATABASE': 'testdb'
-        }):
-            config = get_db_config()
-            assert config['encrypt'] == True
-        
-        # Non-Azure without encryption (default)
-        with patch.dict(os.environ, {
-            'MSSQL_SERVER': 'localhost',
-            'MSSQL_USER': 'testuser',
-            'MSSQL_PASSWORD': 'testpass',
-            'MSSQL_DATABASE': 'testdb'
-        }):
-            config = get_db_config()
-            assert config['encrypt'] == False
+        with patch.dict(os.environ, _env(MSSQL_SERVER="db.example.com", MSSQL_PORT="14330"), clear=True):
+            cfg = get_db_config()
+        assert cfg["server"] == "db.example.com"
+        assert cfg["port"] == 14330
+
+    def test_invalid_port_falls_back_to_default(self):
+        with patch.dict(os.environ, _env(MSSQL_PORT="not-a-number"), clear=True):
+            cfg = get_db_config()
+        assert cfg["port"] == 1433  # regression: old code left the bad string in place
+
+    def test_invalid_timeouts_fall_back(self):
+        with patch.dict(
+            os.environ,
+            _env(MSSQL_QUERY_TIMEOUT="x", MSSQL_LOGIN_TIMEOUT="y"),
+            clear=True,
+        ):
+            cfg = get_db_config()
+        assert cfg["timeout"] == 30
+        assert cfg["login_timeout"] == 15
+
+    def test_custom_login_timeout(self):
+        with patch.dict(os.environ, _env(MSSQL_LOGIN_TIMEOUT="5"), clear=True):
+            cfg = get_db_config()
+        assert cfg["login_timeout"] == 5
+
+    def test_azure_sql_sets_tds_and_encrypt_string(self):
+        with patch.dict(
+            os.environ, _env(MSSQL_SERVER="myserver.database.windows.net"), clear=True
+        ):
+            cfg = get_db_config()
+        assert cfg["tds_version"] == "7.4"
+        assert cfg["server"].endswith(";Encrypt=yes;TrustServerCertificate=no")
+
+    def test_non_azure_encrypt_opt_in(self):
+        with patch.dict(os.environ, _env(MSSQL_ENCRYPT="true"), clear=True):
+            cfg = get_db_config()
+        assert cfg["tds_version"] == "7.4"
+        assert cfg["server"].endswith(";Encrypt=yes;TrustServerCertificate=yes")
+
+    def test_non_azure_encrypt_default_off(self):
+        with patch.dict(os.environ, _env(), clear=True):
+            cfg = get_db_config()
+        assert "tds_version" not in cfg
+        assert ";Encrypt=" not in cfg["server"]
+
+    def test_localdb_conversion(self):
+        with patch.dict(
+            os.environ,
+            {
+                "MSSQL_SERVER": "(localdb)\\MSSQLLocalDB",
+                "MSSQL_DATABASE": "testdb",
+                "MSSQL_WINDOWS_AUTH": "true",
+            },
+            clear=True,
+        ):
+            cfg = get_db_config()
+        assert cfg["server"] == ".\\MSSQLLocalDB"
+
+    def test_windows_auth_drops_credentials(self):
+        with patch.dict(
+            os.environ,
+            {"MSSQL_DATABASE": "testdb", "MSSQL_WINDOWS_AUTH": "true"},
+            clear=True,
+        ):
+            cfg = get_db_config()
+        assert "user" not in cfg
+        assert "password" not in cfg
+
+    def test_missing_sql_auth_config_raises(self):
+        with patch.dict(os.environ, {"MSSQL_SERVER": "localhost"}, clear=True), pytest.raises(
+            ValueError, match="Missing required database configuration"
+        ):
+            get_db_config()
+
+    def test_missing_database_windows_auth_raises(self):
+        with patch.dict(os.environ, {"MSSQL_WINDOWS_AUTH": "true"}, clear=True), pytest.raises(
+            ValueError, match="Missing required database configuration"
+        ):
+            get_db_config()
 
 
-class TestTableNameValidation:
-    """Test SQL table name validation and escaping."""
-    
-    def test_valid_table_names(self):
-        """Test validation of valid table names."""
-        valid_names = [
-            'users',
-            'UserAccounts',
-            'user_accounts',
-            'table123',
-            'dbo.users',
-            'schema_name.table_name'
-        ]
-        
-        for name in valid_names:
-            escaped = validate_table_name(name)
-            assert escaped is not None
-            assert '[' in escaped and ']' in escaped
-    
-    def test_invalid_table_names(self):
-        """Test rejection of invalid table names."""
-        invalid_names = [
-            'users; DROP TABLE users',  # SQL injection
-            'users OR 1=1',              # SQL injection
-            'users--',                   # SQL comment
-            'users/*comment*/',          # SQL comment
-            'users\'',                   # Quote
-            'users"',                    # Double quote
-            'schema.name.table',         # Too many dots
-            'user@table',                # Invalid character
-            'user#table',                # Invalid character
-            '',                          # Empty
-            '.',                         # Just dot
-            '..',                        # Double dot
-        ]
-        
-        for name in invalid_names:
-            with pytest.raises(ValueError, match="Invalid table name"):
-                validate_table_name(name)
-    
-    def test_table_name_escaping(self):
-        """Test proper escaping of table names."""
-        assert validate_table_name('users') == '[users]'
-        assert validate_table_name('dbo.users') == '[dbo].[users]'
-        assert validate_table_name('my_table_123') == '[my_table_123]'
+class TestValidateTableName:
+    @pytest.mark.parametrize(
+        "name,expected",
+        [
+            ("users", "[users]"),
+            ("my_table_123", "[my_table_123]"),
+            ("dbo.users", "[dbo].[users]"),
+        ],
+    )
+    def test_valid(self, name, expected):
+        assert validate_table_name(name) == expected
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "users; DROP TABLE users",
+            "users' OR '1'='1",
+            "users--",
+            "users/*x*/",
+            'users"',
+            "schema.name.table",
+            "user@table",
+            "",
+            ".",
+            "..",
+        ],
+    )
+    def test_invalid(self, name):
+        with pytest.raises(ValueError, match="Invalid table name"):
+            validate_table_name(name)

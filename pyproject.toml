@@ -1,7 +1,7 @@
 [project]
 name = "microsoft_sql_server_mcp"
-version = "0.2.0"
-description = "A Model Context Protocol (MCP) server that enables secure interaction with Microsoft SQL Server databases. Fork of RichardHan/mssql_mcp_server with a pinned mcp SDK version, connection reuse, capped/escaped result output, a query timeout, and separate read/write tools."
+version = "0.3.0"
+description = "A Model Context Protocol (MCP) server for Microsoft SQL Server. Fork of RichardHan/mssql_mcp_server on the mcp 2.x MCPServer API: stateless per-request connections, dual stdio + stateless Streamable HTTP transports, capped/escaped result output, query + login timeouts, and separate read/write tools."
 readme = "README.md"
 requires-python = ">=3.11"
 authors = [
@@ -16,9 +16,11 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
 ]
 dependencies = [
-    "mcp>=1.0.0,<2.0.0",
+    "mcp>=2.1,<3",
     "pymssql>=2.3.13",
 ]
 
@@ -33,6 +35,7 @@ build-backend = "hatchling.build"
 
 [project.scripts]
 mssql_mcp_server = "mssql_mcp_server:main"
+mssql_mcp_server-http = "mssql_mcp_server:main_http"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mssql_mcp_server"]
