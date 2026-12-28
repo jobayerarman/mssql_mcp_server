@@ -20,6 +20,7 @@ import re
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from importlib.metadata import version
 from typing import NamedTuple, TypeVar
 
 import anyio
@@ -263,7 +264,11 @@ async def app_lifespan(server: MCPServer) -> AsyncIterator[AppContext]:
     yield AppContext(cfg=cfg)
 
 
-mcp = MCPServer("mssql_mcp_server", lifespan=app_lifespan)
+mcp = MCPServer(
+    "mssql_mcp_server",
+    version=version("microsoft_sql_server_mcp"),
+    lifespan=app_lifespan,
+)
 
 _READ_ANNOTATIONS = ToolAnnotations(
     read_only_hint=True, destructive_hint=False, idempotent_hint=True

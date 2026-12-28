@@ -1,5 +1,6 @@
 """Per-request DB helpers and the MCP tool / resource surface (mcp 2.x MCPServer)."""
 
+from importlib.metadata import version
 from unittest.mock import patch
 
 import pymssql
@@ -129,6 +130,11 @@ def test_blocking_write_does_not_commit_on_error():
 # --------------------------------------------------------------------------- #
 # MCP surface via an in-memory client
 # --------------------------------------------------------------------------- #
+async def test_server_reports_its_package_version():
+    async with Client(server.mcp) as client:
+        assert client.server_info.version == version("microsoft_sql_server_mcp") != ""
+
+
 async def test_list_tools_names_and_annotations():
     async with Client(server.mcp) as client:
         tools = {t.name: t for t in (await client.list_tools()).tools}
