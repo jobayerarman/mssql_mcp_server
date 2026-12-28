@@ -10,9 +10,8 @@ def test_server_initialization():
 async def test_list_tools():
     """Test that list_tools returns expected tools."""
     tools = await list_tools()
-    assert len(tools) == 1
-    assert tools[0].name == "execute_sql"
-    assert "query" in tools[0].inputSchema["properties"]
+    assert [tool.name for tool in tools] == ["execute_sql_read", "execute_sql_write"]
+    assert all("query" in tool.inputSchema["properties"] for tool in tools)
 
 @pytest.mark.asyncio
 async def test_call_tool_invalid_name():
@@ -22,9 +21,9 @@ async def test_call_tool_invalid_name():
 
 @pytest.mark.asyncio
 async def test_call_tool_missing_query():
-    """Test calling execute_sql without a query."""
+    """Test calling a tool without a query."""
     with pytest.raises(ValueError, match="Query is required"):
-        await call_tool("execute_sql", {})
+        await call_tool("execute_sql_read", {})
 
 # Skip database-dependent tests if no database connection
 @pytest.mark.asyncio
