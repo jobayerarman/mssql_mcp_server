@@ -1,45 +1,33 @@
-# tests/conftest.py
+"""Shared test fixtures.
+
+The suite is offline: no test needs a live SQL Server. Tests that exercise the
+DB path either patch ``pymssql.connect`` or rely on a fast connect failure
+(``MSSQL_LOGIN_TIMEOUT`` is forced low below).
+"""
+
+
 import pytest
-import os
-import pymssql
 
-@pytest.fixture(scope="session")
-def mssql_connection():
-    """Create a test database connection."""
-    try:
-        connection = pymssql.connect(
-            server=os.getenv("MSSQL_SERVER", "localhost"),
-            user=os.getenv("MSSQL_USER", "sa"),
-            password=os.getenv("MSSQL_PASSWORD", "testpassword"),
-            database=os.getenv("MSSQL_DATABASE", "test_db")
-        )
-        
-        # Create a test table
-        cursor = connection.cursor()
-        cursor.execute("""
-            IF NOT EXISTS (SELECT * FROM sys.tables WHERE name = 'test_table')
-            CREATE TABLE test_table (
-                id INT IDENTITY(1,1) PRIMARY KEY,
-                name VARCHAR(255),
-                value INT
-            )
-        """)
-        connection.commit()
-        
-        yield connection
-        
-        # Cleanup
-        cursor.execute("DROP TABLE IF EXISTS test_table")
-        connection.commit()
-        cursor.close()
-        connection.close()
-            
-    except pymssql.Error as e:
-        pytest.fail(f"Failed to connect to SQL Server: {e}")
+_REQUIRED_ENV = {
+    "MSSQL_SERVER": "127.0.0.1",
+    "MSSQL_USER": "sa",
+    "MSSQL_PASSWORD": "unused-in-offline-tests",
+    "MSSQL_DATABASE": "tempdb",
+    "MSSQL_LOGIN_TIMEOUT": "2",
+    "MSSQL_QUERY_TIMEOUT": "2",
+}
 
-@pytest.fixture(scope="session")
-def mssql_cursor(mssql_connection):
-    """Create a test cursor."""
-    cursor = mssql_connection.cursor()
-    yield cursor
-    cursor.close()
+
+@pytest.fixture(autouse=True)
+def _base_env(monkeypatch):
+    """Provide the minimum config so ``get_db_config`` / the lifespan don't raise.
+
+    Individual config tests override this with their own ``monkeypatch`` /
+    ``patch.dict(clear=True)``.
+    """
+    for key, value in _REQUIRED_ENV.items():
+        monkeypatch.setenv(key, value)
+    # Never let a real ambient value leak in.
+    for key in ("MSSQL_PORT", "MSSQL_ENCRYPT", "MSSQL_WINDOWS_AUTH", "MSSQL_MAX_ROWS"):
+        monkeypatch.delenv(key, raising=False)
+    yield
